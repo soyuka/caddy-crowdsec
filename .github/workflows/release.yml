@@ -1,0 +1,127 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      caddy_version:
+        description: Caddy version (default latest stable)
+        required: false
+      bouncer_version:
+        description: caddy-crowdsec-bouncer version (default latest)
+        required: false
+  push:
+    tags:
+      - 'v*'
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  GO_VERSION: '1.27.4'
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      caddy: ${{ steps.v.outputs.caddy }}
+      bouncer: ${{ steps.v.outputs.bouncer }}
+      tag: ${{ steps.v.outputs.tag }}
+      exists: ${{ steps.v.outputs.exists }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_CADDY: ${{ inputs.caddy_version }}
+          IN_BOUNCER: ${{ inputs.bouncer_version }}
+        run: |
+          caddy=$IN_CADDY
+          bouncer=$IN_BOUNCER
+          if [[ ${{ github.event_name }} == push ]]; then
+            caddy=$(sed -n 's/^CADDY_VERSION=${CADDY_VERSION:-\(.*\)}$/\1/p' build.sh)
+            bouncer=$(sed -n 's/^BOUNCER_VERSION=${BOUNCER_VERSION:-\(.*\)}$/\1/p' build.sh)
+          fi
+          [[ -n $caddy ]] || caddy=$(gh api repos/caddyserver/caddy/releases/latest --jq .tag_name)
+          [[ -n $bouncer ]] || bouncer=$(gh api repos/hslatman/caddy-crowdsec-bouncer/releases/latest --jq .tag_name)
+          [[ $caddy == v* ]] || caddy=v$caddy
+          [[ $bouncer == v* ]] || bouncer=v$bouncer
+          tag=caddy-$caddy-crowdsec-$bouncer
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exists=true
+          else
+            exists=false
+          fi
+          {
+            echo "caddy=$caddy"
+            echo "bouncer=$bouncer"
+            echo "tag=$tag"
+            echo "exists=$exists"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.exists == 'false'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Build
+        env:
+          CADDY_VERSION: ${{ needs.resolve.outputs.caddy }}
+          BOUNCER_VERSION: ${{ needs.resolve.outputs.bouncer }}
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          ./build.sh
+          cd build
+          src=caddy-$CADDY_VERSION-crowdsec-$BOUNCER_VERSION
+          mkdir -p ../dist
+          mv "$src" "../dist/$src-linux-$GOARCH"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: caddy-linux-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          for f in caddy-*-linux-*; do
+            sha256sum "$f" > "$f.sha256"
+          done
+          cat ./*.sha256
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist/*-linux-amd64
+            dist/*-linux-arm64
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          CADDY: ${{ needs.resolve.outputs.caddy }}
+          BOUNCER: ${{ needs.resolve.outputs.bouncer }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Caddy $CADDY with CrowdSec bouncer $BOUNCER" \
+            --notes "Caddy $CADDY built with github.com/hslatman/caddy-crowdsec-bouncer/http $BOUNCER, Go ${{ env.GO_VERSION }}, CGO_ENABLED=0. Verify with sha256sum -c and gh attestation verify."
