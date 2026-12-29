@@ -32,7 +32,7 @@ if [[ ${USE_DOCKER:-0} == 1 ]]; then
 else
 	xcaddy=$(command -v xcaddy || true)
 	if [[ -z $xcaddy ]]; then
-		GOBIN=$OUT_DIR/.bin go install "github.com/caddyserver/xcaddy/cmd/xcaddy@$XCADDY_VERSION"
+		env -u GOOS -u GOARCH GOBIN="$OUT_DIR/.bin" go install "github.com/caddyserver/xcaddy/cmd/xcaddy@$XCADDY_VERSION"
 		xcaddy=$OUT_DIR/.bin/xcaddy
 	fi
 	CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH XCADDY_SETCAP=0 \
